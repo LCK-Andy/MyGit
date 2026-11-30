@@ -1,1 +1,6 @@
-/build
+/build/
+build/
+.mygit/
+*.o
+*.out
+.DS_Store
