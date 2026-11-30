@@ -12,6 +12,9 @@ namespace mygit {
 
 namespace {
 
+// Tree objects store hashes as 20 raw bytes, not as 40 hex characters. This
+// converts the hex form used everywhere else into the binary form used inside
+// a tree (and back again in parseTree).
 std::string hexToBytes(const std::string &hex) {
     if (hex.size() % 2 != 0) {
         throw std::runtime_error("invalid object hash");
@@ -32,12 +35,15 @@ std::string hexToBytes(const std::string &hex) {
     return out;
 }
 
-// Git sorts tree entries by name, treating directories as "name/".
+// Git sorts tree entries by name, but treats a directory as if its name ended
+// with "/". That is why "foo/" sorts before "foo.txt" in a real Git tree.
 std::string sortKey(const TreeEntry &entry) {
     return entry.name + (isTreeMode(entry.mode) ? "/" : "");
 }
 
 void validateEntry(const TreeEntry &entry) {
+    // A name cannot contain a slash (that would mean nested directories, which
+    // are separate tree objects) or a NUL (the entry separator).
     if (entry.name.empty() || entry.name.find('/') != std::string::npos ||
         entry.name.find('\0') != std::string::npos) {
         throw std::runtime_error("invalid tree entry name: " + entry.name);
@@ -50,6 +56,7 @@ void validateEntry(const TreeEntry &entry) {
 } // namespace
 
 bool isTreeMode(const std::string &mode) {
+    // Git writes "40000" (no leading zero) but displays "040000".
     return mode == "40000" || mode == "040000";
 }
 
@@ -57,6 +64,9 @@ ObjectStore::ObjectStore(std::filesystem::path objectsDir)
     : objectsDir_(std::move(objectsDir)) {}
 
 std::string ObjectStore::hashObject(const std::string &type, const std::string &data) {
+    // The header is essential. Git hashes "<type> <size>\0<data>", not just
+    // the file contents; that is why a blob's hash differs from `sha1sum`.
+    // The size is the number of bytes in data, not the number of characters.
     std::string full;
     full.reserve(type.size() + 1 + std::to_string(data.size()).size() + 1 + data.size());
     full += type;
@@ -71,6 +81,8 @@ std::filesystem::path ObjectStore::pathFor(const std::string &hash) const {
     if (hash.size() != 40) {
         throw std::runtime_error("invalid object hash: " + hash);
     }
+    // Git fans objects out into 256 directories (one per first byte) so a
+    // repository with many objects does not put everything in one directory.
     return objectsDir_ / hash.substr(0, 2) / hash.substr(2);
 }
 
@@ -90,6 +102,8 @@ std::string ObjectStore::write(const std::string &type, const std::string &data)
     const std::string hash = sha1Hex(full);
     const auto path = pathFor(hash);
 
+    // Content addressing means the same content has the same name. If the file
+    // already exists, there is nothing to do: blobs are immutable.
     if (!std::filesystem::exists(path)) {
         writeFile(path, zlibCompress(full));
     }
@@ -102,6 +116,8 @@ std::optional<GitObject> ObjectStore::read(const std::string &hash) const {
         return std::nullopt;
     }
 
+    // Undo the two steps performed by write(): zlib-decompress, then split the
+    // header from the payload at the first NUL byte.
     const std::string full = zlibDecompress(readFile(path));
     const auto nul = full.find('\0');
     if (nul == std::string::npos) {
@@ -118,6 +134,8 @@ std::optional<GitObject> ObjectStore::read(const std::string &hash) const {
     object.type = header.substr(0, space);
     object.data = full.substr(nul + 1);
 
+    // The size in the header must match the payload. A mismatch usually means
+    // the object file was corrupted or written by an incompatible tool.
     const std::string sizeText = header.substr(space + 1);
     std::size_t expected = 0;
     try {
@@ -132,6 +150,8 @@ std::optional<GitObject> ObjectStore::read(const std::string &hash) const {
 }
 
 std::optional<std::string> ObjectStore::resolve(const std::string &prefix) const {
+    // Object names are lowercase hex. Normalise the input so an uppercase
+    // abbreviation still works.
     const std::string needle = [&] {
         std::string lowered = prefix;
         std::transform(lowered.begin(), lowered.end(), lowered.begin(),
@@ -139,10 +159,14 @@ std::optional<std::string> ObjectStore::resolve(const std::string &prefix) const
         return lowered;
     }();
 
+    // Four characters is Git's minimum abbreviation; fewer would match too
+    // many objects to be useful.
     if (needle.size() < 4 || needle.size() > 40) {
         return std::nullopt;
     }
 
+    // There is no index of object names, so scan the two-character fan-out
+    // directories and collect every object whose name starts with the prefix.
     std::set<std::string> matches;
     std::error_code ec;
     for (const auto &dir : std::filesystem::directory_iterator(objectsDir_, ec)) {
@@ -169,6 +193,7 @@ std::optional<std::string> ObjectStore::resolve(const std::string &prefix) const
     if (matches.empty()) {
         return std::nullopt;
     }
+    // More than one match is ambiguous; the caller must supply more characters.
     throw std::runtime_error("ambiguous argument '" + prefix + "': multiple objects match");
 }
 
@@ -177,10 +202,14 @@ std::string serializeTree(std::vector<TreeEntry> entries) {
         validateEntry(entry);
     }
 
+    // Git requires tree entries to be sorted. Sorting here means callers can
+    // build a tree as a plain list without worrying about ordering.
     std::sort(entries.begin(), entries.end(), [](const TreeEntry &a, const TreeEntry &b) {
         return sortKey(a) < sortKey(b);
     });
 
+    // The separators are: space after the mode, NUL after the name, then
+    // exactly 20 raw bytes of hash. There are no newlines in a tree object.
     std::string out;
     for (const auto &entry : entries) {
         out += entry.mode;
@@ -196,6 +225,7 @@ std::vector<TreeEntry> parseTree(const std::string &data) {
     std::vector<TreeEntry> entries;
     std::size_t offset = 0;
 
+    // Walk: mode until ' ', name until NUL, then 20 raw hash bytes.
     while (offset < data.size()) {
         const auto space = data.find(' ', offset);
         if (space == std::string::npos) {
@@ -221,6 +251,8 @@ std::vector<TreeEntry> parseTree(const std::string &data) {
 std::string formatTree(const std::vector<TreeEntry> &entries) {
     std::string out;
     for (const auto &entry : entries) {
+        // Git's display format pads modes to six digits, so the directory mode
+        // "40000" appears as "040000", the same as `git ls-tree`.
         std::string mode = entry.mode;
         while (mode.size() < 6) {
             mode.insert(mode.begin(), '0');

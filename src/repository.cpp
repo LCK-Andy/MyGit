@@ -15,8 +15,14 @@
 
 namespace mygit {
 
+// ---------------------------------------------------------------------------
+// Filesystem and formatting helpers
+// ---------------------------------------------------------------------------
+
 namespace {
 
+// Walk up from `start` until a directory containing `.mygit` is found. Git
+// does the same, which is why commands work from any subdirectory.
 fs::path findRepoRoot(const fs::path &start) {
     std::error_code ec;
     fs::path current = fs::absolute(start, ec);
@@ -30,13 +36,15 @@ fs::path findRepoRoot(const fs::path &start) {
         }
         const fs::path parent = current.parent_path();
         if (parent == current) {
-            break;
+            break; // reached the filesystem root
         }
         current = parent;
     }
     return {};
 }
 
+// Git stores commit timestamps as "<unix seconds> <offset>", for example
+// "1796031224 +0800". strftime("%z") gives the current local offset.
 std::string currentTimezone() {
     const std::time_t now = std::time(nullptr);
     std::tm local{};
@@ -51,6 +59,9 @@ std::string currentTimezone() {
     return tz.size() == 5 ? tz : "+0000";
 }
 
+// `git log` prints dates like "Mon Nov 30 17:33:44 2026 +0800". A commit only
+// stores UTC seconds plus an offset, so shift by the offset and format the
+// result as UTC; appending the original offset then reproduces Git's output.
 std::string formatGitDate(long long epoch, const std::string &tz) {
     int sign = 1;
     int hours = 0;
@@ -77,6 +88,9 @@ std::string formatGitDate(long long epoch, const std::string &tz) {
     return std::string(buffer) + " " + zone;
 }
 
+// A commit signature line looks like:
+//   Andy <andy@example.com> 1796031224 +0800
+// This splits it into the pieces `log` needs to display.
 struct Signature {
     std::string name;
     std::string email;
@@ -110,6 +124,8 @@ std::string shortHash(const std::string &hash) {
     return hash.substr(0, 7);
 }
 
+// A tiny trie that turns flat index paths into nested trees. For example,
+// "src/main.cpp" becomes a file entry inside a "src" directory node.
 struct TreeNode {
     std::map<std::string, TreeNode> dirs;
     std::map<std::string, std::string> files;
@@ -118,6 +134,9 @@ struct TreeNode {
 std::vector<std::string> splitPath(const std::string &path) {
     std::vector<std::string> parts;
     std::string current;
+
+    // Git always uses '/' in tree paths, even on Windows, so split on '/' and
+    // ignore repeated or trailing separators.
     for (const char c : path) {
         if (c == '/') {
             if (!current.empty()) {
@@ -137,6 +156,7 @@ std::vector<std::string> splitPath(const std::string &path) {
 void insertIndexEntry(TreeNode &node, const std::vector<std::string> &parts,
                       std::size_t index, const std::string &hash) {
     if (index + 1 == parts.size()) {
+        // Last component: this is a file, not a directory.
         node.files[parts[index]] = hash;
         return;
     }
@@ -145,11 +165,16 @@ void insertIndexEntry(TreeNode &node, const std::vector<std::string> &parts,
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// Construction and repository layout
+// ---------------------------------------------------------------------------
+
 Repository::Repository()
     : root_(fs::current_path()),
       gitDir_(root_ / ".mygit"),
       store_(gitDir_ / "objects"),
       initialized_(false) {
+    // Look upwards first so "mygit status" works inside a subdirectory.
     const fs::path found = findRepoRoot(root_);
     if (!found.empty()) {
         root_ = found;
@@ -160,6 +185,8 @@ Repository::Repository()
 }
 
 int Repository::init() {
+    // `init` always creates a repository in the current directory, even if a
+    // parent directory already contains one (that is also Git's behaviour).
     const fs::path cwd = fs::current_path();
     const fs::path gitDir = cwd / ".mygit";
 
@@ -172,11 +199,16 @@ int Repository::init() {
         return 0;
     }
 
+    // The same directory skeleton as a real repository. `refs/tags` is created
+    // for future use even though tags are not implemented yet.
     fs::create_directories(gitDir / "objects");
     fs::create_directories(gitDir / "refs" / "heads");
     fs::create_directories(gitDir / "refs" / "tags");
 
+    // HEAD is a symbolic ref: it names the branch that is currently checked
+    // out, rather than storing a commit hash directly.
     writeFile(gitDir / "HEAD", "ref: refs/heads/main\n");
+
     writeFile(gitDir / "config",
               "[core]\n"
               "    repositoryformatversion = 0\n"
@@ -203,6 +235,10 @@ bool Repository::requireRepo() const {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Refs
+// ---------------------------------------------------------------------------
+
 std::string Repository::headCommit() const {
     const fs::path headPath = gitDir_ / "HEAD";
     if (!fs::exists(headPath)) {
@@ -211,12 +247,16 @@ std::string Repository::headCommit() const {
 
     const std::string head = trim(readFile(headPath));
     if (startsWith(head, "ref: ")) {
+        // Symbolic ref: resolve "ref: refs/heads/main" to the ref file.
+        // A missing ref file simply means the branch has no commits yet.
         const fs::path ref = gitDir_ / head.substr(5);
         if (!fs::exists(ref)) {
             return "";
         }
         return trim(readFile(ref));
     }
+    // Detached HEAD: the file contains a commit hash directly. MyGit never
+    // creates this state, but it can read it.
     return head;
 }
 
@@ -238,13 +278,19 @@ fs::path Repository::refPath() const {
     return gitDir_ / "refs" / "heads" / currentBranch();
 }
 
+// ---------------------------------------------------------------------------
+// Index (the staging area)
+// ---------------------------------------------------------------------------
+
 std::map<std::string, std::string> Repository::readIndex() const {
     std::map<std::string, std::string> index;
     std::ifstream in(gitDir_ / "index");
     std::string line;
 
     while (std::getline(in, line)) {
-        // "<40 hex hash> <path>"; the path is stored last so spaces are safe.
+        // Format: "<40 hex hash> <path>". The path comes last so filenames
+        // containing spaces still round-trip. A later duplicate replaces the
+        // earlier entry, which makes `add` idempotent.
         if (line.size() < 42) {
             continue;
         }
@@ -261,6 +307,7 @@ std::map<std::string, std::string> Repository::readIndex() const {
 }
 
 void Repository::writeIndex(const std::map<std::string, std::string> &index) const {
+    // std::map keeps paths sorted, so the file is stable and easy to diff.
     std::string out;
     for (const auto &[path, hash] : index) {
         out += hash;
@@ -270,6 +317,10 @@ void Repository::writeIndex(const std::map<std::string, std::string> &index) con
     }
     writeFile(gitDir_ / "index", out);
 }
+
+// ---------------------------------------------------------------------------
+// add
+// ---------------------------------------------------------------------------
 
 int Repository::add(const std::vector<std::string> &paths) {
     if (!requireRepo()) {
@@ -285,6 +336,8 @@ int Repository::add(const std::vector<std::string> &paths) {
     std::size_t staged = 0;
 
     auto stageFile = [&](const fs::path &path) {
+        // Paths in the index are relative to the repository root, not to the
+        // directory the command was run from.
         std::error_code ec;
         const fs::path rel = fs::relative(path, root_, ec);
         if (ec) {
@@ -296,11 +349,15 @@ int Repository::add(const std::vector<std::string> &paths) {
         const std::string relString = rel.generic_string();
         if (relString.empty() || relString == ".." || startsWith(relString, "../") ||
             relString.front() == ' ' || relString.find('\n') != std::string::npos) {
+            // The text index format cannot represent these safely.
             std::cerr << "error: refusing to stage unsupported path: " << path.string() << "\n";
             ok = false;
             return;
         }
 
+        // Staging is exactly two steps: store the file contents as a blob and
+        // remember "path -> blob hash" in the index. The file name is not part
+        // of the blob, so renaming a file does not change its hash.
         const std::string content = readFile(path);
         const std::string hash = store_.write("blob", content);
         index[relString] = hash;
@@ -319,6 +376,8 @@ int Repository::add(const std::vector<std::string> &paths) {
         }
 
         if (fs::is_directory(input, ec)) {
+            // Adding a directory means adding every file below it. Skip the
+            // repository's own metadata and a nested real Git repository.
             try {
                 for (auto it = fs::recursive_directory_iterator(
                          input, fs::directory_options::skip_permission_denied);
@@ -345,12 +404,18 @@ int Repository::add(const std::vector<std::string> &paths) {
         }
     }
 
+    // Write once at the end so a partially failed `add` still records the
+    // files that were staged successfully.
     writeIndex(index);
     if (staged == 0 && ok) {
         std::cout << "nothing to add\n";
     }
     return ok ? 0 : 1;
 }
+
+// ---------------------------------------------------------------------------
+// Trees and commits
+// ---------------------------------------------------------------------------
 
 std::string Repository::buildTreeFromIndex(const std::map<std::string, std::string> &index) {
     TreeNode root;
@@ -363,6 +428,8 @@ std::string Repository::buildTreeFromIndex(const std::map<std::string, std::stri
         insertIndexEntry(root, parts, 0, hash);
     }
 
+    // Write children before parents: a directory entry needs the hash of the
+    // subtree it points at, so the recursion is bottom-up.
     std::function<std::string(const TreeNode &)> writeNode = [&](const TreeNode &node) {
         std::vector<TreeEntry> entries;
         for (const auto &[name, child] : node.dirs) {
@@ -392,9 +459,13 @@ int Repository::commit(const std::string &message, bool allowEmpty) {
         return 1;
     }
 
+    // A commit is a pointer to a snapshot, so first freeze the staged index
+    // into a root tree object.
     const std::string treeHash = buildTreeFromIndex(index);
     const std::string parent = headCommit();
 
+    // Refuse no-op commits: Git also reports "nothing to commit" when the new
+    // tree is identical to the parent's tree.
     if (!parent.empty() && !allowEmpty) {
         const auto parentObject = store_.read(parent);
         if (parentObject && parentObject->type == "commit" &&
@@ -418,6 +489,9 @@ int Repository::commit(const std::string &message, bool allowEmpty) {
     const std::time_t now = std::time(nullptr);
     const std::string timezone = currentTimezone();
 
+    // Commit objects are plain text with a header block, a blank line, and the
+    // message. "author" and "committer" are normally identical here; real Git
+    // distinguishes them when you amend, rebase, or cherry-pick.
     std::ostringstream buffer;
     buffer << "tree " << treeHash << "\n";
     if (!parent.empty()) {
@@ -431,6 +505,10 @@ int Repository::commit(const std::string &message, bool allowEmpty) {
     }
 
     const std::string commitHash = store_.write("commit", buffer.str());
+
+    // Moving the branch ref is the entire "commit succeeds" step. Note that
+    // the index is intentionally kept: it still describes the tracked files,
+    // and Git behaves the same way.
     writeFile(refPath(), commitHash + "\n");
 
     std::cout << "[" << currentBranch() << " " << shortHash(commitHash) << "] "
@@ -450,6 +528,8 @@ int Repository::log() const {
         return 1;
     }
 
+    // There is no commit list stored anywhere: history is a linked list
+    // discovered by following "parent" lines in each commit object.
     while (!hash.empty()) {
         const auto object = store_.read(hash);
         if (!object || object->type != "commit") {
@@ -472,6 +552,8 @@ int Repository::log() const {
             position = eol + 1;
 
             if (line.empty()) {
+                // The header ends at the blank line; everything after it is
+                // the commit message.
                 message = content.substr(position);
                 break;
             }
@@ -512,6 +594,8 @@ std::map<std::string, std::string> Repository::flattenTree(const std::string &tr
         return result;
     }
 
+    // A tree can point to blobs or to other trees. Recurse into subtrees so
+    // callers get a simple "path -> blob hash" map regardless of depth.
     for (const auto &entry : parseTree(object->data)) {
         const std::string path = prefix.empty() ? entry.name : prefix + "/" + entry.name;
         if (isTreeMode(entry.mode)) {
@@ -535,6 +619,7 @@ std::map<std::string, std::string> Repository::readHeadTree() const {
         return {};
     }
 
+    // The commit header starts with "tree <hash>".
     const auto eol = commit->data.find('\n');
     if (eol == std::string::npos) {
         return {};
@@ -552,6 +637,7 @@ std::map<std::string, std::string> Repository::scanWorkingTree() const {
              it != fs::recursive_directory_iterator(); ++it) {
             const std::string name = it->path().filename().string();
             if (it->is_directory() && (name == ".mygit" || name == ".git")) {
+                // Never treat repository metadata as project content.
                 it.disable_recursion_pending();
                 continue;
             }
@@ -565,6 +651,8 @@ std::map<std::string, std::string> Repository::scanWorkingTree() const {
                 continue;
             }
 
+            // Hash the file without writing a blob. status and diff are
+            // read-only commands and should not grow the object store.
             const std::string content = readFile(it->path());
             files[rel.generic_string()] = ObjectStore::hashObject("blob", content);
         }
@@ -575,11 +663,19 @@ std::map<std::string, std::string> Repository::scanWorkingTree() const {
     return files;
 }
 
+// ---------------------------------------------------------------------------
+// status
+// ---------------------------------------------------------------------------
+
 int Repository::status() const {
     if (!requireRepo()) {
         return 1;
     }
 
+    // Three snapshots are enough to describe every state:
+    //   HEAD tree  = last commit
+    //   index      = what will go into the next commit
+    //   working    = what is on disk right now
     const auto headTree = readHeadTree();
     const auto index = readIndex();
     const auto workingTree = scanWorkingTree();
@@ -593,6 +689,7 @@ int Repository::status() const {
     std::vector<Change> unstagedChanges;
     std::vector<Change> untrackedFiles;
 
+    // Staged = index differs from the last commit.
     for (const auto &[path, hash] : index) {
         const auto committed = headTree.find(path);
         if (committed == headTree.end()) {
@@ -602,6 +699,7 @@ int Repository::status() const {
         }
     }
 
+    // Unstaged = working tree differs from the index.
     for (const auto &[path, hash] : index) {
         const auto working = workingTree.find(path);
         if (working == workingTree.end()) {
@@ -611,6 +709,7 @@ int Repository::status() const {
         }
     }
 
+    // Untracked = on disk but never added to the index.
     for (const auto &[path, hash] : workingTree) {
         (void)hash;
         if (index.find(path) == index.end()) {
@@ -649,6 +748,10 @@ int Repository::status() const {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// diff
+// ---------------------------------------------------------------------------
+
 std::string Repository::objectContent(const std::string &hash) const {
     const auto object = store_.read(hash);
     if (!object) {
@@ -669,11 +772,13 @@ int Repository::diff(bool cached) const {
     std::map<std::string, std::string> newSide;
 
     if (cached) {
+        // --cached: show what the next commit would change relative to HEAD.
         oldSide = readHeadTree();
         newSide = index;
     } else {
+        // Default: compare the index (last staged state) with the files on
+        // disk. Untracked files are deliberately excluded, like `git diff`.
         oldSide = index;
-        // Untracked files are not part of a worktree diff, just like in Git.
         for (const auto &[path, hash] : workingTree) {
             if (index.count(path) != 0) {
                 newSide[path] = hash;
@@ -681,6 +786,7 @@ int Repository::diff(bool cached) const {
         }
     }
 
+    // Union of both sides so additions and deletions are reported too.
     std::set<std::string> paths;
     for (const auto &[path, hash] : oldSide) {
         (void)hash;
@@ -698,15 +804,18 @@ int Repository::diff(bool cached) const {
         const bool hasNew = newIt != newSide.end();
 
         if (hasOld && hasNew && oldIt->second == newIt->second) {
-            continue;
+            continue; // unchanged
         }
 
+        // Old content always comes from the object store. New content comes
+        // from the index for --cached, or straight from disk otherwise.
         const std::string oldContent = hasOld ? objectContent(oldIt->second) : "";
         std::string newContent;
         if (hasNew) {
             newContent = cached ? objectContent(newIt->second) : readFile(root_ / path);
         }
 
+        // A Git-style header. The "/dev/null" side marks a new or deleted file.
         std::cout << "diff --mygit a/" << path << " b/" << path << "\n";
         std::cout << "--- " << (hasOld ? "a/" + path : "/dev/null") << "\n";
         std::cout << "+++ " << (hasNew ? "b/" + path : "/dev/null") << "\n";
@@ -725,11 +834,16 @@ int Repository::diff(bool cached) const {
         std::cout << "@@ -" << (oldCount == 0 ? 0 : 1) << "," << oldCount
                   << " +" << (newCount == 0 ? 0 : 1) << "," << newCount << " @@\n";
 
+        // A full LCS table is O(n*m) memory. For a learning tool this is fine,
+        // but skip absurdly large files instead of allocating gigabytes.
         if (oldCount * newCount > 4000000) {
             std::cout << "  (diff too large to display line by line)\n";
             continue;
         }
 
+        // lcs[i][j] = length of the longest common subsequence of
+        // oldLines[i:] and newLines[j:]. Filling it backwards makes the walk
+        // below straightforward.
         std::vector<std::vector<std::uint32_t>> lcs(
             oldCount + 1, std::vector<std::uint32_t>(newCount + 1, 0));
 
@@ -743,6 +857,7 @@ int Repository::diff(bool cached) const {
             }
         }
 
+        // Walk the table and emit context (' '), deletions ('-'), additions ('+').
         std::size_t i = 0;
         std::size_t j = 0;
         while (i < oldCount && j < newCount) {
@@ -770,11 +885,17 @@ int Repository::diff(bool cached) const {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// cat-file and hash-object
+// ---------------------------------------------------------------------------
+
 int Repository::catFile(const std::string &option, const std::string &name) const {
     if (!requireRepo()) {
         return 1;
     }
 
+    // Accept the conveniences people expect from Git: HEAD, a branch name, or
+    // an abbreviated hash.
     std::string requested = name;
     if (name == "HEAD" || name == "@") {
         requested = headCommit();
@@ -818,8 +939,10 @@ int Repository::catFile(const std::string &option, const std::string &name) cons
     }
     if (option == "-p") {
         if (object->type == "tree") {
+            // Trees are binary on disk; show them in `ls-tree` format.
             std::cout << formatTree(parseTree(object->data));
         } else {
+            // Blobs and commits are already human-readable.
             std::cout.write(object->data.data(), static_cast<std::streamsize>(object->data.size()));
         }
         return 0;
@@ -837,6 +960,9 @@ int Repository::hashObject(const std::string &file, bool write) {
     }
 
     const std::string content = readFile(file);
+
+    // Hash first. Without -w this works even outside a repository, just like
+    // `git hash-object`.
     const std::string hash = ObjectStore::hashObject("blob", content);
 
     if (write) {
@@ -850,7 +976,13 @@ int Repository::hashObject(const std::string &file, bool write) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// config
+// ---------------------------------------------------------------------------
+
 std::map<std::string, std::string> Repository::readConfig() const {
+    // The config file is INI-like. Flatten it to "section.key" values so the
+    // rest of the code can ask for "user.name" directly.
     std::map<std::string, std::string> values;
     std::ifstream in(gitDir_ / "config");
     if (!in) {
@@ -887,6 +1019,8 @@ void Repository::writeConfig(const std::map<std::string, std::string> &values) c
         return it == values.end() ? fallback : it->second;
     };
 
+    // Only user.* is writable today, so rewrite the fixed core section and the
+    // two values we care about.
     std::string content;
     content += "[core]\n";
     content += "    repositoryformatversion = 0\n";
@@ -935,6 +1069,7 @@ int Repository::configList() const {
         return 1;
     }
 
+    // std::map keeps the output deterministic (core.* before user.*).
     for (const auto &[key, value] : readConfig()) {
         std::cout << key << "=" << value << "\n";
     }

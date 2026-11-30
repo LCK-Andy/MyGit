@@ -4,6 +4,10 @@
 #include <string>
 #include <vector>
 
+// The command-line layer. It only understands arguments and flags; all real
+// work lives in Repository. Keeping this file thin makes it obvious which
+// behaviour belongs to the "UI" and which belongs to the object model.
+
 namespace {
 
 void printUsage(std::ostream &out) {
@@ -46,6 +50,9 @@ int main(int argc, char **argv) {
             args.emplace_back(argv[i]);
         }
 
+        // The constructor locates the repository (walking up from the current
+        // directory). Commands that need a repository check it themselves, so
+        // `init` and `hash-object` can still run outside one.
         mygit::Repository repo;
 
         if (command == "init") {
@@ -59,6 +66,9 @@ int main(int argc, char **argv) {
             return repo.add(args);
         }
         if (command == "commit") {
+            // Accept both `commit -m "msg"` and `commit "msg"`, plus an
+            // optional --allow-empty. Extra words are joined with spaces, so
+            // quoting is optional for simple messages.
             std::string message;
             bool allowEmpty = false;
             bool haveMessage = false;
@@ -114,6 +124,8 @@ int main(int argc, char **argv) {
             return repo.catFile(args[0], args[1]);
         }
         if (command == "hash-object") {
+            // `-w` stores the blob; without it the command is a pure hash
+            // function and works outside a repository.
             bool write = false;
             std::string file;
             for (const auto &arg : args) {
@@ -162,6 +174,8 @@ int main(int argc, char **argv) {
         printUsage(std::cerr);
         return 1;
     } catch (const std::exception &error) {
+        // Unexpected failures (corrupt objects, I/O errors) are reported in
+        // one place instead of every command duplicating error handling.
         std::cerr << "fatal: " << error.what() << "\n";
         return 1;
     }

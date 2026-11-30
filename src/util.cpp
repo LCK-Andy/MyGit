@@ -14,6 +14,9 @@ std::string hexEncode(const unsigned char *data, std::size_t len) {
     static const char digits[] = "0123456789abcdef";
     std::string out;
     out.reserve(len * 2);
+
+    // One byte becomes two hex characters, so a 20-byte SHA-1 digest becomes
+    // the familiar 40-character object name.
     for (std::size_t i = 0; i < len; ++i) {
         out.push_back(digits[(data[i] >> 4) & 0x0f]);
         out.push_back(digits[data[i] & 0x0f]);
@@ -25,6 +28,8 @@ std::string sha1Hex(const std::string &data) {
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int digestLen = 0;
 
+    // Use the EVP interface instead of the old SHA1() function: it is the
+    // supported API in OpenSSL 3+ and does not trigger deprecation warnings.
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     if (ctx == nullptr) {
         throw std::runtime_error("failed to allocate SHA-1 context");
@@ -42,6 +47,8 @@ std::string sha1Hex(const std::string &data) {
 }
 
 std::string zlibCompress(const std::string &data) {
+    // compressBound() is zlib's upper bound for the compressed size, so one
+    // allocation is enough. Git uses the default compression level too.
     uLongf capacity = compressBound(static_cast<uLong>(data.size()));
     std::string out(capacity, '\0');
 
@@ -58,9 +65,8 @@ std::string zlibCompress(const std::string &data) {
 }
 
 std::string zlibDecompress(const std::string &data) {
-    // Loose objects are usually written with a single deflate stream, but the
-    // decompressed size is not stored anywhere. Start with a reasonable guess
-    // and grow the buffer until it fits.
+    // A zlib stream does not record the decompressed size, so we start with a
+    // guess and double the buffer whenever zlib reports "output too small".
     uLongf capacity = static_cast<uLongf>(std::max<std::size_t>(data.size() * 4, 256));
 
     for (;;) {
@@ -88,6 +94,9 @@ std::string readFile(const fs::path &path) {
     if (!in) {
         throw std::runtime_error("cannot open file: " + path.string());
     }
+
+    // Stream the whole file into memory. Loose objects in a learning project
+    // are small enough that this keeps the code simple.
     std::ostringstream buffer;
     buffer << in.rdbuf();
     return buffer.str();
@@ -122,6 +131,9 @@ std::vector<std::string> splitLines(const std::string &s) {
     std::vector<std::string> lines;
     std::istringstream in(s);
     std::string line;
+
+    // std::getline already drops the trailing '\n'; strip '\r' so files saved
+    // on Windows diff cleanly against LF files.
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
