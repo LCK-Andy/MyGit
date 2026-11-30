@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <set>
 #include <stdexcept>
+#include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace mygit {
@@ -55,7 +58,7 @@ void validateEntry(const TreeEntry &entry) {
 
 } // namespace
 
-bool isTreeMode(const std::string &mode) {
+bool isTreeMode(std::string_view mode) {
     // Git writes "40000" (no leading zero) but displays "040000".
     return mode == "40000" || mode == "040000";
 }
@@ -138,9 +141,10 @@ std::optional<GitObject> ObjectStore::read(const std::string &hash) const {
     // the object file was corrupted or written by an incompatible tool.
     const std::string sizeText = header.substr(space + 1);
     std::size_t expected = 0;
-    try {
-        expected = static_cast<std::size_t>(std::stoull(sizeText));
-    } catch (const std::exception &) {
+    const auto *begin = sizeText.data();
+    const auto *end = begin + sizeText.size();
+    const auto parsed = std::from_chars(begin, end, expected);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
         throw std::runtime_error("corrupt object " + hash + ": bad size");
     }
     if (expected != object.data.size()) {
@@ -154,8 +158,9 @@ std::optional<std::string> ObjectStore::resolve(const std::string &prefix) const
     // abbreviation still works.
     const std::string needle = [&] {
         std::string lowered = prefix;
-        std::transform(lowered.begin(), lowered.end(), lowered.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::ranges::transform(lowered, lowered.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
         return lowered;
     }();
 
@@ -181,7 +186,7 @@ std::optional<std::string> ObjectStore::resolve(const std::string &prefix) const
             if (!file.is_regular_file(ec)) continue;
 
             const std::string candidate = dirName + file.path().filename().string();
-            if (startsWith(candidate, needle)) {
+            if (candidate.starts_with(needle)) {
                 matches.insert(candidate);
             }
         }
@@ -204,9 +209,7 @@ std::string serializeTree(std::vector<TreeEntry> entries) {
 
     // Git requires tree entries to be sorted. Sorting here means callers can
     // build a tree as a plain list without worrying about ordering.
-    std::sort(entries.begin(), entries.end(), [](const TreeEntry &a, const TreeEntry &b) {
-        return sortKey(a) < sortKey(b);
-    });
+    std::ranges::sort(entries, {}, sortKey);
 
     // The separators are: space after the mode, NUL after the name, then
     // exactly 20 raw bytes of hash. There are no newlines in a tree object.
@@ -239,8 +242,8 @@ std::vector<TreeEntry> parseTree(const std::string &data) {
         TreeEntry entry;
         entry.mode = data.substr(offset, space - offset);
         entry.name = data.substr(space + 1, nul - space - 1);
-        entry.hash = hexEncode(
-            reinterpret_cast<const unsigned char *>(data.data() + nul + 1), 20);
+        entry.hash = hexEncode(std::span<const unsigned char>(
+            reinterpret_cast<const unsigned char *>(data.data() + nul + 1), 20));
 
         entries.push_back(std::move(entry));
         offset = nul + 21;

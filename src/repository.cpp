@@ -3,14 +3,16 @@
 #include "mygit/util.hpp"
 
 #include <algorithm>
-#include <cstdint>
+#include <charconv>
 #include <ctime>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace mygit {
@@ -98,20 +100,27 @@ struct Signature {
     std::string tz;
 };
 
-Signature parseSignature(const std::string &text) {
+Signature parseSignature(std::string_view text) {
     Signature signature;
     const auto lt = text.find('<');
     const auto gt = text.find('>');
-    if (lt == std::string::npos || gt == std::string::npos || gt <= lt) {
+    if (lt == std::string_view::npos || gt == std::string_view::npos || gt <= lt) {
         signature.name = trim(text);
         return signature;
     }
 
     signature.name = trim(text.substr(0, lt));
-    signature.email = text.substr(lt + 1, gt - lt - 1);
+    signature.email = std::string(text.substr(lt + 1, gt - lt - 1));
 
-    std::istringstream rest(text.substr(gt + 1));
-    rest >> signature.epoch >> signature.tz;
+    // The remainder is "<unix seconds> <timezone>", for example
+    // "1796031224 +0800". std::from_chars parses the number without the
+    // locale and allocation overhead of a stream.
+    const std::string rest = trim(text.substr(gt + 1));
+    const auto space = rest.find(' ');
+    if (space != std::string::npos) {
+        std::from_chars(rest.data(), rest.data() + space, signature.epoch);
+        signature.tz = rest.substr(space + 1);
+    }
     return signature;
 }
 
@@ -246,7 +255,7 @@ std::string Repository::headCommit() const {
     }
 
     const std::string head = trim(readFile(headPath));
-    if (startsWith(head, "ref: ")) {
+    if (head.starts_with("ref: ")) {
         // Symbolic ref: resolve "ref: refs/heads/main" to the ref file.
         // A missing ref file simply means the branch has no commits yet.
         const fs::path ref = gitDir_ / head.substr(5);
@@ -268,7 +277,7 @@ std::string Repository::currentBranch() const {
 
     const std::string head = trim(readFile(headPath));
     const std::string prefix = "ref: refs/heads/";
-    if (startsWith(head, prefix)) {
+    if (head.starts_with(prefix)) {
         return head.substr(prefix.size());
     }
     return "(detached)";
@@ -347,7 +356,7 @@ int Repository::add(const std::vector<std::string> &paths) {
         }
 
         const std::string relString = rel.generic_string();
-        if (relString.empty() || relString == ".." || startsWith(relString, "../") ||
+        if (relString.empty() || relString == ".." || relString.starts_with("../") ||
             relString.front() == ' ' || relString.find('\n') != std::string::npos) {
             // The text index format cannot represent these safely.
             std::cerr << "error: refusing to stage unsupported path: " << path.string() << "\n";
@@ -469,7 +478,7 @@ int Repository::commit(const std::string &message, bool allowEmpty) {
     if (!parent.empty() && !allowEmpty) {
         const auto parentObject = store_.read(parent);
         if (parentObject && parentObject->type == "commit" &&
-            startsWith(parentObject->data, "tree ")) {
+            parentObject->data.starts_with("tree ")) {
             const auto eol = parentObject->data.find('\n');
             if (eol != std::string::npos) {
                 const std::string parentTree = parentObject->data.substr(5, eol - 5);
@@ -557,9 +566,9 @@ int Repository::log() const {
                 message = content.substr(position);
                 break;
             }
-            if (startsWith(line, "parent ")) {
+            if (line.starts_with("parent ")) {
                 parent = line.substr(7);
-            } else if (startsWith(line, "author ")) {
+            } else if (line.starts_with("author ")) {
                 authorLine = line.substr(7);
             }
         }
@@ -615,7 +624,7 @@ std::map<std::string, std::string> Repository::readHeadTree() const {
     }
 
     const auto commit = store_.read(head);
-    if (!commit || commit->type != "commit" || !startsWith(commit->data, "tree ")) {
+    if (!commit || commit->type != "commit" || !commit->data.starts_with("tree ")) {
         return {};
     }
 
@@ -834,52 +843,33 @@ int Repository::diff(bool cached) const {
         std::cout << "@@ -" << (oldCount == 0 ? 0 : 1) << "," << oldCount
                   << " +" << (newCount == 0 ? 0 : 1) << "," << newCount << " @@\n";
 
-        // A full LCS table is O(n*m) memory. For a learning tool this is fine,
-        // but skip absurdly large files instead of allocating gigabytes.
-        if (oldCount * newCount > 4000000) {
-            std::cout << "  (diff too large to display line by line)\n";
-            continue;
+        // Let the standard library find where the two versions diverge. The
+        // common prefix comes from std::mismatch; the common suffix is scanned
+        // from the back. Everything between them is printed as one replaced
+        // block. This is not a minimal diff, but it is simple and avoids
+        // hand-rolling a longest-common-subsequence algorithm.
+        const auto firstDifference =
+            std::mismatch(oldLines.begin(), oldLines.end(), newLines.begin(), newLines.end());
+        const std::size_t prefix =
+            static_cast<std::size_t>(std::distance(oldLines.begin(), firstDifference.first));
+
+        std::size_t suffix = 0;
+        while (suffix < oldCount - prefix && suffix < newCount - prefix &&
+               oldLines[oldCount - 1 - suffix] == newLines[newCount - 1 - suffix]) {
+            ++suffix;
         }
 
-        // lcs[i][j] = length of the longest common subsequence of
-        // oldLines[i:] and newLines[j:]. Filling it backwards makes the walk
-        // below straightforward.
-        std::vector<std::vector<std::uint32_t>> lcs(
-            oldCount + 1, std::vector<std::uint32_t>(newCount + 1, 0));
-
-        for (std::size_t i = oldCount; i-- > 0;) {
-            for (std::size_t j = newCount; j-- > 0;) {
-                if (oldLines[i] == newLines[j]) {
-                    lcs[i][j] = lcs[i + 1][j + 1] + 1;
-                } else {
-                    lcs[i][j] = std::max(lcs[i + 1][j], lcs[i][j + 1]);
-                }
-            }
+        for (std::size_t i = 0; i < prefix; ++i) {
+            std::cout << " " << oldLines[i] << "\n";
         }
-
-        // Walk the table and emit context (' '), deletions ('-'), additions ('+').
-        std::size_t i = 0;
-        std::size_t j = 0;
-        while (i < oldCount && j < newCount) {
-            if (oldLines[i] == newLines[j]) {
-                std::cout << " " << oldLines[i] << "\n";
-                ++i;
-                ++j;
-            } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
-                std::cout << "-" << oldLines[i] << "\n";
-                ++i;
-            } else {
-                std::cout << "+" << newLines[j] << "\n";
-                ++j;
-            }
-        }
-        while (i < oldCount) {
+        for (std::size_t i = prefix; i < oldCount - suffix; ++i) {
             std::cout << "-" << oldLines[i] << "\n";
-            ++i;
         }
-        while (j < newCount) {
-            std::cout << "+" << newLines[j] << "\n";
-            ++j;
+        for (std::size_t i = prefix; i < newCount - suffix; ++i) {
+            std::cout << "+" << newLines[i] << "\n";
+        }
+        for (std::size_t i = oldCount - suffix; i < oldCount; ++i) {
+            std::cout << " " << oldLines[i] << "\n";
         }
     }
     return 0;

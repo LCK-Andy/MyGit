@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mygit {
@@ -77,6 +78,6 @@ std::vector<TreeEntry> parseTree(const std::string &data);
 // Human-readable tree, matching `git cat-file -p <tree>`.
 std::string formatTree(const std::vector<TreeEntry> &entries);
 
-bool isTreeMode(const std::string &mode);
+bool isTreeMode(std::string_view mode);
 
 } // namespace mygit

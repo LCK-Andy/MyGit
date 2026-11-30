@@ -1,10 +1,10 @@
 # MyGit
 
 [![CI](https://github.com/LCK-Andy/MyGit/actions/workflows/ci.yml/badge.svg)](https://github.com/LCK-Andy/MyGit/actions/workflows/ci.yml)
-![C++17](https://img.shields.io/badge/C%2B%2B-17-blue)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Dependencies](https://img.shields.io/badge/deps-OpenSSL%20%7C%20zlib-lightgrey)
 
-A small Git implementation in C++17, written to understand what actually happens inside
+A small Git implementation in C++20, written to understand what actually happens inside
 `git init`, `git add`, `git commit`, `git log`, and friends.
 
 The object format is **byte-for-byte compatible with real Git**. A blob written by MyGit has
@@ -102,7 +102,7 @@ Initial commit
 
 ## Quick start
 
-Requires CMake 3.16+, a C++17 compiler, OpenSSL, and zlib.
+Requires CMake 3.16+, a C++20 compiler, OpenSSL, and zlib.
 
 ```bash
 cmake -S . -B build
@@ -190,14 +190,18 @@ tests/
 
 ## Design notes and limitations
 
-This is deliberately a small implementation. Known differences from Git:
+This is deliberately a small implementation. It leans on C++20 standard-library
+facilities where they make the intent clearer — `std::filesystem`, `std::span`,
+`std::ranges::sort`, `std::mismatch`, and `std::from_chars` — instead of
+reimplementing algorithms by hand. Known differences from Git:
 
 - The index is a text file rather than Git's binary index, so there is no stat cache or file-mode
   tracking.
 - Every file is stored as mode `100644`; the executable bit is not preserved.
 - No `.gitignore` support yet, so `mygit add .` stages everything, including `build/`.
 - No branches, checkout, reset, merge, tags, packfiles, or remotes. `main` is the only branch.
-- `diff` prints one whole-file hunk instead of Git's grouped hunks.
+- `diff` trims the common prefix and suffix and prints one hunk; it is not a
+  minimal diff and does not group distant changes like Git.
 - Paths are handled as UTF-8 strings; unusual platform path encodings are not covered.
 
 Each of these keeps the core object model small and visible.

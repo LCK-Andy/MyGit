@@ -7,24 +7,26 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace mygit {
 
-std::string hexEncode(const unsigned char *data, std::size_t len) {
-    static const char digits[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(len * 2);
+std::string hexEncode(std::span<const unsigned char> bytes) {
+    static constexpr char digits[] = "0123456789abcdef";
 
     // One byte becomes two hex characters, so a 20-byte SHA-1 digest becomes
     // the familiar 40-character object name.
-    for (std::size_t i = 0; i < len; ++i) {
-        out.push_back(digits[(data[i] >> 4) & 0x0f]);
-        out.push_back(digits[data[i] & 0x0f]);
+    std::string out(bytes.size() * 2, '\0');
+    std::size_t position = 0;
+
+    for (const unsigned char byte : bytes) {
+        out[position++] = digits[byte >> 4];
+        out[position++] = digits[byte & 0x0f];
     }
     return out;
 }
 
-std::string sha1Hex(const std::string &data) {
+std::string sha1Hex(std::string_view data) {
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int digestLen = 0;
 
@@ -43,7 +45,7 @@ std::string sha1Hex(const std::string &data) {
     if (!ok) {
         throw std::runtime_error("SHA-1 computation failed");
     }
-    return hexEncode(digest, digestLen);
+    return hexEncode({digest, digestLen});
 }
 
 std::string zlibCompress(const std::string &data) {
@@ -118,18 +120,18 @@ void writeFile(const fs::path &path, const std::string &data) {
     }
 }
 
-std::string trim(const std::string &s) {
+std::string trim(std::string_view s) {
     const auto first = s.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) {
-        return "";
+    if (first == std::string_view::npos) {
+        return {};
     }
     const auto last = s.find_last_not_of(" \t\r\n");
-    return s.substr(first, last - first + 1);
+    return std::string(s.substr(first, last - first + 1));
 }
 
-std::vector<std::string> splitLines(const std::string &s) {
+std::vector<std::string> splitLines(std::string_view s) {
     std::vector<std::string> lines;
-    std::istringstream in(s);
+    std::istringstream in{std::string(s)};
     std::string line;
 
     // std::getline already drops the trailing '\n'; strip '\r' so files saved
@@ -138,13 +140,9 @@ std::vector<std::string> splitLines(const std::string &s) {
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
-        lines.push_back(line);
+        lines.push_back(std::move(line));
     }
     return lines;
-}
-
-bool startsWith(const std::string &s, const std::string &prefix) {
-    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
 }
 
 } // namespace mygit

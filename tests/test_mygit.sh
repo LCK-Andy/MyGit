@@ -63,6 +63,12 @@ blob_hash="$(run hash-object hello.txt)"
 check_eq "blob object exists" "yes" "$([[ -f ".mygit/objects/${blob_hash:0:2}/${blob_hash:2}" ]] && echo yes || echo no)"
 check_eq "cat-file -t" "blob" "$(run cat-file -t "$blob_hash")"
 check_eq "cat-file -p" "hello" "$(run cat-file -p "$blob_hash" | tr -d '\n')"
+check_eq "cat-file -s" "6" "$(run cat-file -s "$blob_hash")"
+
+printf '' > empty.txt
+check_eq "empty blob hash" "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391" \
+    "$(run hash-object empty.txt)"
+rm -f empty.txt
 
 if command -v git > /dev/null 2>&1; then
     check_eq "blob hash matches git hash-object" \
